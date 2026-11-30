@@ -49,6 +49,26 @@ def _buffered_pdf_pages(path, retries=3):
 ALLOWED_CORRECTION_SOLUTIONS = {"broken", "remove_broken", "remove", "div100", "no_interp"}
 BROKEN_STATUS_VALUES = {"broken", "repaired", "under_renovation", "no_meter"}
 
+# Why a listed missing_start / missing_end candidate has no fix (its suggestion):
+# suggestion -> (description in the candidate file, label in the review plot's blue span)
+EDGE_GAP_REASONS = {
+    "no_fix_restart": (
+        "No fix: the counter restarted across this gap (the reading after it is lower), "
+        "so it can't be interpolated. Scaled, or N/A if too little of the month has readings.",
+        "no fix: counter restarted",
+    ),
+    "no_fix_no_earlier_data": (
+        "No fix: no earlier readings in the data file, so it can't be interpolated. "
+        "Scaled, or N/A if too little of the month has readings.",
+        "no fix: no earlier data in file",
+    ),
+    "no_later_data": (
+        "No later readings in the data file yet: use a file with more days after the month. "
+        "Otherwise scaled, or N/A if too little of the month has readings.",
+        "no later data in file yet: use a file with more days after the month",
+    ),
+}
+
 ###################################################################
 ###################################################################
 
@@ -817,6 +837,46 @@ def suggest_meter_issues(data, stuck_run_threshold=50, jump_multiplier=20, max_r
     ).reset_index(drop=True)
 
 
+def review_window_with_context(data, window_start, window_end, n_before=50):
+    """
+    Data for finding problems in a review window (e.g. one month) that cross its edges.
+
+    Returns the review window plus, for each meter:
+    - its last n_before valid readings before the window (the rest before the window
+      are NaN), so a restart/drop right after a gap that crosses the window start is
+      found, and a stuck run that starts before the window still reaches
+      stuck_run_threshold (n_before should be at least that threshold)
+    - every reading after the window (e.g. the extra week in the data file), so a drop
+      near the window end can be seen recovering, and a missing end can be checked
+      for a valid reading after it
+
+    Only n_before readings are kept before the window, so problems from earlier months
+    don't fill suggest_meter_issues' max_rows_per_meter. Meters with no valid reading
+    inside the window are all NaN, so they are still flagged all_nan.
+    """
+    window_start = pd.to_datetime(window_start)
+    window_end = pd.to_datetime(window_end)
+
+    in_window = data.loc[window_start:window_end]
+    before = data.loc[data.index < window_start]
+
+    keep_before = {}
+    for meter in data.columns:
+        if in_window[meter].notna().any():
+            keep_before[meter] = before[meter].dropna().index[-n_before:]
+
+    first = min((idx[0] for idx in keep_before.values() if len(idx)), default=window_start)
+    out = data.loc[first:].copy()
+    pre = out.index < window_start
+    for meter in out.columns:
+        if meter not in keep_before:
+            # no data in the window: nothing outside it either (stays all_nan)
+            out.loc[pre | (out.index > window_end), meter] = np.nan
+        else:
+            out.loc[pre & ~out.index.isin(keep_before[meter]), meter] = np.nan
+    return out
+
+
 
 ###################################################################
 ###################################################################
@@ -1387,8 +1447,15 @@ def update_special_meter_candidates_workbook(
     meter_corrections_file=None,
     stuck_solution="remove",
     data_source="harvest",
+    issue_data=None,
 ):
     """
+    issue_data (optional): the review window with readings around it
+    (review_window_with_context). Used to detect stuck runs / restarts / drops that
+    cross the window edges; only rows starting in the window are kept (stuck runs:
+    overlapping it). Also used to skip missing_start / missing_end rows that have a
+    valid reading on the other side of the window edge (they are interpolated).
+
     Rules:
     - keep unresolved existing candidate rows, except stale rows that are now
       fully explained by broken-meter windows
@@ -1462,6 +1529,31 @@ def update_special_meter_candidates_workbook(
         if first_valid is None or last_valid is None:
             return rows
 
+        # with issue_data, a missing edge is not listed when the kWh math can
+        # interpolate across it: there is a valid reading on the other side of the
+        # window edge AND the counter didn't reset across the gap (the reading after
+        # the gap is not lower than the one before it). A gap ending in a restart
+        # can't be interpolated, so it is still listed.
+        # The reason a listed edge has no fix (see EDGE_GAP_REASONS) goes in its
+        # suggestion/description, and is shown as a label on the review plot.
+        has_valid_before = has_valid_after = False
+        start_reason = end_reason = None
+        if issue_data is not None and meter_name in issue_data.columns:
+            context = issue_data[meter_name].copy()
+            context.index = pd.to_datetime(context.index, errors="coerce")
+            valid_before = context[context.index < window_start].dropna()
+            valid_after = context[context.index > window_end].dropna()
+            has_valid_before = (
+                not valid_before.empty
+                and meter_series.loc[first_valid] >= valid_before.iloc[-1]
+            )
+            has_valid_after = (
+                not valid_after.empty
+                and valid_after.iloc[0] >= meter_series.loc[last_valid]
+            )
+            start_reason = "no_fix_no_earlier_data" if valid_before.empty else "no_fix_restart"
+            end_reason = "no_later_data" if valid_after.empty else "no_fix_restart"
+
         first_pos = window_index.get_loc(first_valid)
         last_pos = window_index.get_loc(last_valid)
 
@@ -1473,7 +1565,7 @@ def update_special_meter_candidates_workbook(
         if isinstance(last_pos, np.ndarray):
             last_pos = int(last_pos[0])
 
-        if info_value in {"missing start", "missing start and end"} and first_pos > 0:
+        if info_value in {"missing start", "missing start and end"} and first_pos > 0 and not has_valid_before:
             last_missing_before_first_valid = window_index[first_pos - 1]
             rows.append({
                 "meter_name": meter_name,
@@ -1481,13 +1573,16 @@ def update_special_meter_candidates_workbook(
                 "start_datetime": window_start,
                 "end_datetime": last_missing_before_first_valid,
                 "issue_type": "missing_start",
-                "description": "No valid data from analysis window start to last missing timestamp before first valid reading.",
-                "suggestion": "review_summary",
+                "description": (
+                    EDGE_GAP_REASONS[start_reason][0] if start_reason else
+                    "No valid data from analysis window start to last missing timestamp before first valid reading."
+                ),
+                "suggestion": start_reason or "review_summary",
                 "r2": r2_value,
                 "approved": 0,
             })
 
-        if info_value in {"missing end", "missing start and end"} and last_pos < len(window_index) - 1:
+        if info_value in {"missing end", "missing start and end"} and last_pos < len(window_index) - 1 and not has_valid_after:
             first_missing_after_last_valid = window_index[last_pos + 1]
             rows.append({
                 "meter_name": meter_name,
@@ -1495,8 +1590,11 @@ def update_special_meter_candidates_workbook(
                 "start_datetime": first_missing_after_last_valid,
                 "end_datetime": window_end,
                 "issue_type": "missing_end",
-                "description": "No valid data from first missing timestamp after last valid reading to analysis window end.",
-                "suggestion": "review_summary",
+                "description": (
+                    EDGE_GAP_REASONS[end_reason][0] if end_reason else
+                    "No valid data from first missing timestamp after last valid reading to analysis window end."
+                ),
+                "suggestion": end_reason or "review_summary",
                 "r2": r2_value,
                 "approved": 0,
             })
@@ -1561,7 +1659,23 @@ def update_special_meter_candidates_workbook(
             )
         ].copy()
 
-    issue_df = suggest_meter_issues(data)
+    if issue_data is None:
+        issue_df = suggest_meter_issues(data)
+    else:
+        # issue_data reaches outside the window (see review_window_with_context).
+        # Keep rows that start in the window [window_start, window_end), so a problem
+        # at a month edge is listed in one month only. Stuck runs are kept if they
+        # overlap the window at all (they skip review and go to the master sheet).
+        # all_nan rows have no dates and are kept.
+        issue_df = suggest_meter_issues(issue_data)
+        if not issue_df.empty:
+            row_start = pd.to_datetime(issue_df["start_datetime"], errors="coerce")
+            row_end = pd.to_datetime(issue_df["end_datetime"], errors="coerce")
+            starts_in = (row_start >= window_start) & (row_start < window_end)
+            overlaps = (row_start < window_end) & (row_end >= window_start)
+            is_stuck = issue_df["issue_type"].eq("stuck_run")
+            keep = starts_in | (is_stuck & overlaps) | row_start.isna()
+            issue_df = issue_df[keep].reset_index(drop=True)
     if issue_df.empty:
         issue_df = pd.DataFrame(columns=[
             "meter_name",
@@ -2029,9 +2143,12 @@ def _plot_single_meter_review(
     report_start=None,
     report_end=None,
     boundary_df=None,
+    min_valid_fraction=None,
 ):
     """
     Draw one review meter graph.
+    min_valid_fraction (optional): monthly_min_valid_fraction, shown in the label of
+    missing_start / missing_end spans that have no fix.
 
     This is the shared plotting engine used by endpoint review PDFs,
     maintenance review PDFs, and approved change preview PDFs.
@@ -2247,8 +2364,54 @@ def _plot_single_meter_review(
                         clip_on=True,
                     )
             elif pd.notna(start) and pd.notna(end):
+                # missing edges are drawn over the whole gap on the graph, not just the
+                # part inside the review window: back to the last reading before it
+                # (missing_start) or on to where readings come back, e.g. a restart
+                # (missing_end), or to the graph edge if that reading isn't on it
+                valid_times = meter_series.dropna().index
+                if issue_type == "missing_start":
+                    before = valid_times[valid_times < start]
+                    start = before[-1] if len(before) else plot_start
+                elif issue_type == "missing_end":
+                    after = valid_times[valid_times > end]
+                    end = after[0] if len(after) else plot_end
                 start = max(start, plot_start)
                 end = min(end, plot_end)
+
+                # missing edges with no fix get a label saying why and what happens
+                # (the reason is the suggestion; the description is checked too, since
+                # the suggestion can be replaced by review_remove_broken)
+                gap_label = ""
+                if issue_type in {"missing_start", "missing_end"}:
+                    reason = str(row.get("suggestion", "")).strip()
+                    if reason not in EDGE_GAP_REASONS:
+                        description = str(row.get("description", "")).strip()
+                        reason = next(
+                            (k for k, (desc, _) in EDGE_GAP_REASONS.items() if desc == description),
+                            "",
+                        )
+                    if reason:
+                        outcome = "scaled or N/A"
+                        if min_valid_fraction is not None:
+                            outcome += f" if < {min_valid_fraction:.0%} of month has data"
+                        gap_label = f"{EDGE_GAP_REASONS[reason][1]}\n{outcome}"
+
+                if start <= end and gap_label:
+                    narrow = (end - start) < (plot_end - plot_start) * 0.25
+                    ax.text(
+                        start + (end - start) / 2 if narrow else start + (plot_end - plot_start) * 0.01,
+                        0.03,
+                        gap_label,
+                        transform=ax.get_xaxis_transform(),
+                        ha="center" if narrow else "left",
+                        multialignment="left",
+                        va="bottom",
+                        rotation=90 if narrow else 0,
+                        fontsize=8,
+                        color="navy",
+                        clip_on=True,
+                    )
+
                 if start <= end:
                     # bands too narrow to see get drawn as a thin blue line at
                     # their edge (kept inside the plot) so they still show
@@ -2550,11 +2713,14 @@ def plot_review_meters_with_overlays(
     meter_type_map=None,
     report_start=None,
     report_end=None,
+    min_valid_fraction=None,
 ):
     """
     Create the kwh_end_points.ipynb review PDF using the shared meter plot function
     with red broken meter overlays and blue candidate overlays.
     report_start / report_end (optional) draw vertical report range lines.
+    min_valid_fraction (optional): monthly_min_valid_fraction, shown in the label of
+    missing_start / missing_end spans that have no fix.
     """
     if data is None or data.empty:
         raise ValueError("data is empty.")
@@ -2563,7 +2729,19 @@ def plot_review_meters_with_overlays(
     broken_source_df = load_broken_meter_workbook(broken_meters_file)
 
     candidate_meters = set(candidate_df.get("meter_name", pd.Series(dtype=str)))
-    broken_meters = set(broken_source_df.get("meter_name", pd.Series(dtype=str)))
+
+    # broken-list meters are only plotted if their broken interval overlaps the
+    # plotted dates; otherwise the page would have no red span or label explaining it
+    plot_index = pd.to_datetime(data.index, errors="coerce")
+    plot_start, plot_end = plot_index.min(), plot_index.max()
+    broken_starts = pd.to_datetime(broken_source_df.get("start_date"), errors="coerce")
+    broken_ends = pd.to_datetime(broken_source_df.get("end_date"), errors="coerce")
+    broken_in_plot = (
+        (broken_starts.isna() | (broken_starts <= plot_end))
+        & (broken_ends.isna() | (broken_ends >= plot_start))
+    )
+    broken_meters = set(broken_source_df.loc[broken_in_plot, "meter_name"]) if len(broken_source_df) else set()
+
     data_meters = {str(col).strip().lower() for col in data.columns}
 
     review_meters = sorted(
@@ -2617,6 +2795,7 @@ def plot_review_meters_with_overlays(
                 annotation_fields=("broken_dates", "issue_type", "r2"),
                 report_start=report_start,
                 report_end=report_end,
+                min_valid_fraction=min_valid_fraction,
             )
             if fig is None:
                 continue
