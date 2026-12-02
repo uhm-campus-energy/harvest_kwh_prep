@@ -1,5 +1,6 @@
 import os
 import re
+from datetime import date
 import numpy as np
 import pandas as pd
 import math
@@ -333,6 +334,48 @@ def resolve_analysis_window(index, start_time, end_time):
     resolved_end = idx[end_pos]
 
     return resolved_start, resolved_end
+
+
+def _first_of_month_plus(d, n):
+    m = d.month - 1 + n
+    return date(d.year + m // 12, m % 12 + 1, 1)
+
+
+def get_run_ranges(Run_Mode, report_month=None, FY=None, review_whole_year=False):
+    """
+    Report and review ranges for a monthly or annual run (notebooks 1 and 4).
+
+    - Run_Mode "monthly": report range = report_month ("yyyy-mm"), e.g. "2026-11"
+      -> 2026-11-01 00:00 to 2026-12-01 00:00. Review range = the same month.
+    - Run_Mode "annual": report range = fiscal year FY ("fy27" = Jul 1 2026 00:00
+      to Jul 1 2027 00:00). Review range = the last month (June), since earlier
+      months were reviewed in the monthly runs, or the whole fiscal year if
+      review_whole_year is True. FY may have a suffix, e.g. "fy26_AURORA".
+
+    Each 15-min reading at 00:00 on the 1st closes out the previous month, so
+    the report range end is the reading at 00:00 on the 1st after it.
+
+    Returns (report_start, report_end, review_start, review_end) as
+    "YYYY-MM-DD 00:00:00" strings.
+    """
+    if Run_Mode == "monthly":
+        if not re.fullmatch(r"\d{4}-\d{2}", str(report_month)):
+            raise ValueError(f'report_month should look like "2026-11", got "{report_month}".')
+        report_start = date.fromisoformat(f"{report_month}-01")
+        report_end = _first_of_month_plus(report_start, 1)
+        review_start = report_start
+    elif Run_Mode == "annual":
+        fy = re.match(r"fy(\d{2})", str(FY).lower())
+        if fy is None:
+            raise ValueError(f'FY should look like "fy27", got "{FY}".')
+        end_year = 2000 + int(fy.group(1))
+        report_start, report_end = date(end_year - 1, 7, 1), date(end_year, 7, 1)
+        review_start = report_start if review_whole_year else _first_of_month_plus(report_end, -1)
+    else:
+        raise ValueError(f'Run_Mode must be "monthly" or "annual", got "{Run_Mode}".')
+
+    as_text = lambda d: f"{d} 00:00:00"
+    return as_text(report_start), as_text(report_end), as_text(review_start), as_text(report_end)
 
 
 
@@ -2127,6 +2170,62 @@ def _format_review_r2_value(r2_val):
         return f"R² = {r2_val}"
     
 
+def _removed_rows_for_meter(removed_df, meter_name):
+    """Rows of removed_df (export_removed_special_meter_data output) for one meter."""
+    if removed_df is None or removed_df.empty or "meter_name" not in removed_df.columns:
+        return pd.DataFrame()
+    names = removed_df["meter_name"].fillna("").astype(str).str.strip().str.lower()
+    return removed_df[names.eq(str(meter_name).strip().lower())].copy()
+
+
+def _scatter_removed_points(ax, meter_removed, plot_start, plot_end):
+    """
+    Mark removed readings (one meter's rows of export_removed_special_meter_data)
+    as dots: orange = broken list / approved correction, gray = auto-fix
+    (stuck run / recovered drop).
+    """
+    if (
+        meter_removed is None
+        or meter_removed.empty
+        or "datetime" not in meter_removed.columns
+        or "meter_reading" not in meter_removed.columns
+    ):
+        return
+
+    removed_plot = meter_removed.copy()
+    removed_plot["datetime"] = pd.to_datetime(removed_plot["datetime"], errors="coerce")
+    removed_plot = removed_plot[
+        removed_plot["datetime"].between(plot_start, plot_end, inclusive="both")
+    ]
+    if removed_plot.empty:
+        return
+
+    if "issue_type/status" in removed_plot.columns:
+        is_auto_fix = (
+            removed_plot["issue_type/status"]
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .isin(AUTO_FIX_REMOVED_ISSUE_TYPES)
+        )
+    else:
+        is_auto_fix = pd.Series(False, index=removed_plot.index)
+
+    for mask, color in [
+        (~is_auto_fix, REMOVED_POINT_COLOR),
+        (is_auto_fix, AUTO_FIX_REMOVED_POINT_COLOR),
+    ]:
+        if mask.any():
+            ax.scatter(
+                removed_plot.loc[mask, "datetime"],
+                removed_plot.loc[mask, "meter_reading"],
+                s=10,
+                alpha=0.8,
+                marker="o",
+                color=color,
+            )
+
+
 def _plot_single_meter_review(
     meter_name,
     data,
@@ -2210,19 +2309,7 @@ def _plot_single_meter_review(
     else:
         meter_candidates = pd.DataFrame()
 
-    if "meter_name" in removed_df.columns:
-        removed_meter_names = (
-            removed_df["meter_name"]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-            .str.lower()
-        )
-        meter_removed = removed_df[
-            removed_meter_names.eq(meter_name_norm)
-        ].copy()
-    else:
-        meter_removed = pd.DataFrame()
+    meter_removed = _removed_rows_for_meter(removed_df, meter_name_norm)
 
     plot_start = pd.to_datetime(meter_series.index.min())
     plot_end = pd.to_datetime(meter_series.index.max())
@@ -2479,51 +2566,7 @@ def _plot_single_meter_review(
                     clip_on=True,
                 )
 
-    removed_plot = pd.DataFrame()
-    if (
-        not meter_removed.empty
-        and "datetime" in meter_removed.columns
-        and "meter_reading" in meter_removed.columns
-    ):
-        meter_removed["datetime"] = pd.to_datetime(
-            meter_removed["datetime"],
-            errors="coerce",
-        )
-        removed_plot = meter_removed[
-            meter_removed["datetime"].between(
-                plot_start,
-                plot_end,
-                inclusive="both",
-            )
-        ].copy()
-
-        if not removed_plot.empty:
-            # color removed points by reason: auto-fixed (stuck run / recovered drop)
-            # vs. broken list or approved correction
-            if "issue_type/status" in removed_plot.columns:
-                is_auto_fix = (
-                    removed_plot["issue_type/status"]
-                    .astype(str)
-                    .str.strip()
-                    .str.lower()
-                    .isin(AUTO_FIX_REMOVED_ISSUE_TYPES)
-                )
-            else:
-                is_auto_fix = pd.Series(False, index=removed_plot.index)
-
-            for mask, color in [
-                (~is_auto_fix, REMOVED_POINT_COLOR),
-                (is_auto_fix, AUTO_FIX_REMOVED_POINT_COLOR),
-            ]:
-                if mask.any():
-                    ax.scatter(
-                        removed_plot.loc[mask, "datetime"],
-                        removed_plot.loc[mask, "meter_reading"],
-                        s=10,
-                        alpha=0.8,
-                        marker="o",
-                        color=color,
-                    )
+    _scatter_removed_points(ax, meter_removed, plot_start, plot_end)
 
     annotation_lines = []
 
@@ -2565,6 +2608,16 @@ def _plot_single_meter_review(
 
     if "removed_count" in annotation_fields and not meter_removed.empty:
         annotation_lines.append(f"Removed raw points: {len(meter_removed)}")
+
+    # auto-fixes (gray dots) aren't in the candidate file, so list them separately
+    if "auto_fix" in annotation_fields and "issue_type/status" in meter_removed.columns:
+        removed_times = pd.to_datetime(meter_removed["datetime"], errors="coerce")
+        issue = meter_removed["issue_type/status"].fillna("").astype(str).str.strip().str.lower()
+        auto_fix_types = sorted(
+            set(issue[issue.isin(AUTO_FIX_REMOVED_ISSUE_TYPES) & removed_times.between(plot_start, plot_end)])
+        )
+        if auto_fix_types:
+            annotation_lines.append("Auto-fixed (gray): " + ", ".join(auto_fix_types))
 
     if annotation_lines:
         ax.text(
@@ -2612,6 +2665,7 @@ def plot_all_meters_to_pdf(
     meter_type_map=None,
     report_start=None,
     report_end=None,
+    removed_df=None,
 ):
     """
     Plot every meter in the current dataframe to one PDF.
@@ -2619,7 +2673,9 @@ def plot_all_meters_to_pdf(
     This function is currently called with data_corrected in
     1.kwh_end_points.ipynb, so each page identifies the line as
     corrected meter data. report_start / report_end (optional) draw
-    vertical report range lines.
+    vertical report range lines. removed_df (optional, output of
+    export_removed_special_meter_data) marks the readings the corrections
+    took out as orange / gray dots.
     """
     if data is None or data.empty:
         print("No data available for all-meter plotting.")
@@ -2647,8 +2703,27 @@ def plot_all_meters_to_pdf(
                 label=line_label,
             ),
         ]
+        if removed_df is not None:
+            # just the two removed-reading markers from the shared review legend
+            all_meter_legend_handles.extend(
+                get_review_plot_legend_handles(
+                    include_candidates=False, include_removed=True
+                )[2:]
+            )
         if report_start is not None or report_end is not None:
             all_meter_legend_handles.append(_report_range_legend_handle())
+
+        notes = [
+            "Each following page contains one meter.",
+            "Gaps may represent original missing readings.",
+            "Gaps may also represent approved remove or broken meter intervals.",
+        ]
+        if removed_df is not None:
+            notes.append("Dots mark the raw readings that the corrections removed.")
+            notes.append(
+                "Gray dots still on the line are stuck runs found in this run: "
+                "they are removed starting with the next run."
+            )
 
         _add_pdf_legend_page(
             pdf=pdf,
@@ -2658,11 +2733,7 @@ def plot_all_meters_to_pdf(
                 "These plots show meter readings after approved special meter "
                 "corrections have been applied."
             ),
-            notes=[
-                "Each following page contains one meter.",
-                "Gaps may represent original missing readings.",
-                "Gaps may also represent approved remove or broken meter intervals.",
-            ],
+            notes=notes,
         )
 
         normalized_type_map = {
@@ -2681,6 +2752,12 @@ def plot_all_meters_to_pdf(
             )
             ax.set_xlim(data_start, data_end)
             _draw_report_range(ax, report_start, report_end)
+            _scatter_removed_points(
+                ax,
+                _removed_rows_for_meter(removed_df, meter_name),
+                data_start,
+                data_end,
+            )
 
             meter_name_norm = str(meter_name).strip().lower()
             meter_type = normalized_type_map.get(meter_name_norm, "")
@@ -2714,6 +2791,7 @@ def plot_review_meters_with_overlays(
     report_start=None,
     report_end=None,
     min_valid_fraction=None,
+    removed_df=None,
 ):
     """
     Create the kwh_end_points.ipynb review PDF using the shared meter plot function
@@ -2721,6 +2799,10 @@ def plot_review_meters_with_overlays(
     report_start / report_end (optional) draw vertical report range lines.
     min_valid_fraction (optional): monthly_min_valid_fraction, shown in the label of
     missing_start / missing_end spans that have no fix.
+    removed_df (optional, output of export_removed_special_meter_data): marks the
+    readings the master sheet corrections remove as orange / gray dots, and adds a
+    page for each meter with a stuck run on the plotted dates (stuck runs skip the
+    candidate file, so they would otherwise have no page).
     """
     if data is None or data.empty:
         raise ValueError("data is empty.")
@@ -2742,10 +2824,23 @@ def plot_review_meters_with_overlays(
     )
     broken_meters = set(broken_source_df.loc[broken_in_plot, "meter_name"]) if len(broken_source_df) else set()
 
+    # stuck runs skip the candidate file, so meters with stuck-run readings removed on
+    # the plotted dates get their own page (gray dots) so they can still be checked
+    stuck_meters = set()
+    if removed_df is not None and not removed_df.empty:
+        removed_times = pd.to_datetime(removed_df["datetime"], errors="coerce")
+        is_stuck = (
+            removed_df["issue_type/status"].fillna("").astype(str).str.strip().str.lower().eq("stuck_run")
+            & removed_times.between(plot_start, plot_end)
+        )
+        stuck_meters = set(
+            removed_df.loc[is_stuck, "meter_name"].astype(str).str.strip().str.lower()
+        )
+
     data_meters = {str(col).strip().lower() for col in data.columns}
 
     review_meters = sorted(
-        (candidate_meters | broken_meters) & data_meters
+        (candidate_meters | broken_meters | stuck_meters) & data_meters
     )
 
     if not review_meters:
@@ -2758,7 +2853,7 @@ def plot_review_meters_with_overlays(
 
     review_handles = get_review_plot_legend_handles(
         include_candidates=True,
-        include_removed=False,
+        include_removed=removed_df is not None,
     )
     if report_start is not None or report_end is not None:
         review_handles.append(_report_range_legend_handle())
@@ -2771,7 +2866,7 @@ def plot_review_meters_with_overlays(
             handles=review_handles,
             description=(
                 "These plots show raw meter readings together with broken meter "
-                "intervals and unresolved candidate issues."
+                "intervals, unresolved candidate issues and removed readings."
             ),
             notes=[
                 "Red and blue shaded intervals may overlap and appear purple.",
@@ -2779,7 +2874,9 @@ def plot_review_meters_with_overlays(
                 "use solution remove_broken if the meter is not actually broken.",
                 "A black dashed line marks the detected restart or drop timestamp.",
                 "Each red interval is labeled with its status and dates; a blank start or end means it is open.",
-                "Candidate issue type and R² appear in the box at the top left of each plot.",
+                "Candidate issue type, R² and auto-fixes appear in the box at the top left of each plot.",
+                "Gray dots (stuck run / recovered drop) were auto-fixed without review; "
+                "to keep them, delete the row from the master sheet.",
             ],
         )
 
@@ -2789,10 +2886,10 @@ def plot_review_meters_with_overlays(
                 data=data,
                 broken_df=broken_source_df,
                 candidate_df=candidate_df,
-                removed_df=None,
+                removed_df=removed_df,
                 meter_type_map=meter_type_map,
                 ylabel=ylabel,
-                annotation_fields=("broken_dates", "issue_type", "r2"),
+                annotation_fields=("broken_dates", "issue_type", "r2", "auto_fix"),
                 report_start=report_start,
                 report_end=report_end,
                 min_valid_fraction=min_valid_fraction,
@@ -2849,7 +2946,7 @@ def plot_meter_maintenance_review_pdf(
     """
     Create the selected meter maintenance review PDF using the shared meter plot function
     with red broken meter overlays, orange/gray removed reading markers
-    (from the main pipeline's removed_special_meter_data.csv), black dashed
+    (rebuilt from the master sheet with export_removed_special_meter_data), black dashed
     restart lines found directly in data (every restart, including inside
     broken periods; the candidate file is not used), and the magenta boundary
     fix overlay from boundary_df (output of detect_broken_boundary_issues).
