@@ -1491,8 +1491,11 @@ def update_special_meter_candidates_workbook(
     stuck_solution="remove",
     data_source="harvest",
     issue_data=None,
+    stuck_run_threshold=50,
 ):
     """
+    stuck_run_threshold: identical readings in a row that count as a stuck run
+    (passed to suggest_meter_issues).
     issue_data (optional): the review window with readings around it
     (review_window_with_context). Used to detect stuck runs / restarts / drops that
     cross the window edges; only rows starting in the window are kept (stuck runs:
@@ -1703,14 +1706,14 @@ def update_special_meter_candidates_workbook(
         ].copy()
 
     if issue_data is None:
-        issue_df = suggest_meter_issues(data)
+        issue_df = suggest_meter_issues(data, stuck_run_threshold=stuck_run_threshold)
     else:
         # issue_data reaches outside the window (see review_window_with_context).
         # Keep rows that start in the window [window_start, window_end), so a problem
         # at a month edge is listed in one month only. Stuck runs are kept if they
         # overlap the window at all (they skip review and go to the master sheet).
         # all_nan rows have no dates and are kept.
-        issue_df = suggest_meter_issues(issue_data)
+        issue_df = suggest_meter_issues(issue_data, stuck_run_threshold=stuck_run_threshold)
         if not issue_df.empty:
             row_start = pd.to_datetime(issue_df["start_datetime"], errors="coerce")
             row_end = pd.to_datetime(issue_df["end_datetime"], errors="coerce")
