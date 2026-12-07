@@ -10,15 +10,17 @@ This README tells you **which notebook to run, when, and in what order**. Each n
 
 | When                                                                                | What to run                                                                                                       |
 | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| **Every month**, about a week after the month ends                            | Notebook 1 (two passes) → Notebook 4                                                                             |
-| **Every year**, after June ends                                               | Notebook 1 in annual mode (two passes, then Insert) → Notebook 4 in annual mode                                  |
+| **Every month**, about a week after the month ends                            | Notebook 5 (Gilmore swap on the new export) → Notebook 1 (two passes) → Notebook 4                              |
+| **Every year**, after June ends                                               | Notebook 5 (Gilmore swap) → Notebook 1 in annual mode (two passes, then Insert) → Notebook 4 in annual mode → Notebook 3 (square footage) |
 | **Once in a while** (every few months, or when a meter looks broken or fixed) | Notebook 0 ([step-by-step](#4-broken-meter-maintenance-notebook-0)). The next Notebook 1 run picks up the changes. |
 
-| Notebook                       | Purpose                                                                                                                        |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| `0.meter_maintenance.ipynb`  | Maintain the list of broken meters (`running_list_broken_meters.csv`).                                                       |
-| `1.kwh_end_points.ipynb`     | **Main notebook.** Finds and corrects bad readings, then calculates the official monthly and annual kWh.                 |
-| `4.kwh_processing_all.ipynb` | Applies the same corrections, interpolates gaps, and creates the 15-minute interval kWh files for uploading and energy_disagg. |
+| Notebook                       | Purpose                                                                                                                                                                    |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0.meter_maintenance.ipynb`  | Maintain the list of broken meters (`running_list_broken_meters.csv`).                                                                                                   |
+| `1.kwh_end_points.ipynb`     | **Main notebook.** Finds and corrects bad readings, then calculates the official monthly and annual kWh.                                                             |
+| `3.sf_report.ipynb`          | **Annual only.** Copies each building complex's total square footage into `building_complex_master_sheet_fyXX.csv`. See [Notebook 3](#notebook-3-square-footage). |
+| `4.kwh_processing_all.ipynb` | Applies the same corrections, interpolates gaps, and creates the 15-minute interval kWh files for uploading and energy_disagg.                                             |
+| `5.extra.ipynb`              | Data file helpers: the **Gilmore Hall swap (every new export)**, plus combining exports and checking a file's dates. See [Notebook 5](#notebook-5-data-file-helpers). |
 
 ---
 
@@ -36,7 +38,10 @@ data/
                  running_list_broken_meters.csv    known broken periods (edit through notebook 0)
                  special_meter_candidates.csv      problems found by notebook 1, for review
                  fyXX_annual_kwh.csv               annual template filled by notebook 1 (Insert)
+                 building_complex_sf_fyXX.csv      square footage per building complex (input to notebook 3)
+                 building_complex_master_sheet_fyXX.csv   master sheet, square footage filled by notebook 3
   outputs/
+    sf_report_fyXX.csv                             complexes notebook 3 couldn't fill in
     special_meters_corrections_master_sheet.csv    every correction ever approved (built by notebook 1)
     annual_monthly/   official monthly / annual kWh (notebook 1)
     plots/            review PDFs (notebook 1)
@@ -117,8 +122,8 @@ Only when a plot shows something that needs fixing, find that meter's row in `da
 | `solution`  | Use when                                                                                                       |
 | ------------- | -------------------------------------------------------------------------------------------------------------- |
 | `remove`    | The readings in the window are wrong (spike, dip, fake restart). They are removed and the gap is interpolated. |
-| `div100`    | The meter reports 100 times too high in the window.                                                            |
 | `broken`    | The meter is broken from this point on. It is added to the broken list.                                        |
+| `div100`    | The meter reports 100 times too high in the window.                                                            |
 | `no_interp` | The readings in the window should stay blank in notebook 4 (not interpolated).                                 |
 | *(blank)*   | No action. Real restarts and "no fix" edge gaps are left blank.                                                |
 
@@ -153,6 +158,7 @@ The monthly runs have already reviewed July to May, so the annual run reviews **
 
 1. **Download the data:** follow [monthly Step 1](#step-1-download-the-data), including the Gilmore Hall swap. The export must cover the **whole fiscal year**, plus some data before July 1 and about a week after June 30.
 2. **Notebook 1:** follow [monthly Steps 2 to 4](#step-2-notebook-1-first-pass-find-problems) (first pass, review, second pass), but in the Parameters cell set:
+
    ```python
    Run_Mode = "annual"
    FY = "fy27"                 # fy27 = Jul 2026 to Jun 2027
@@ -162,11 +168,13 @@ The monthly runs have already reviewed July to May, so the annual run reviews **
    - The review PDF is named `review_special_meters_plots_fyXX.pdf` and covers June only.
    - `all_meters_plots_fyXX.pdf` shows the whole year. Skim it after the second pass as a final check.
 3. Outputs, ending in `_fyXX`:
+
    - `meter_annual_kwh_fyXX.csv` and `building_annual_kwh_fyXX.csv` (buildings are summed from main meters)
    - one monthly file with all 12 months
    - These are the final numbers. A month can differ a little from its monthly run, because the annual run has more data around it and any later corrections.
 4. To fill the `annual_kwh` column of `data/extracts/fyXX_annual_kwh.csv`, set `Insert = True` and run the last section. The template file must already exist. The notebook lists any meters it couldn't match.
 5. **Notebook 4:** follow [monthly Step 5](#step-5-notebook-4-interval-files) with `Run_Mode = "annual"` and the same `FY` and `var_file_name`.
+6. **Notebook 3, square footage:** put `building_complex_sf_fyXX.csv` and `building_complex_master_sheet_fyXX.csv` in `data/extracts/`, set `FY` in the Parameters cell, and run all cells. Then check `data/outputs/sf_report_fyXX.csv` and fill in the listed complexes by hand if needed. See [Notebook 3](#notebook-3-square-footage). This step doesn't use the meter data, so it can also be done any time the files are ready.
 
 ---
 
@@ -355,6 +363,30 @@ The same cell has the file paths and `reading_interval = '15min'`, which don't n
 
 The same cell has the file paths and `reading_interval = '15min'`, which don't need changing.
 
+### Notebook 3: square footage
+
+**When:** once a year, in the [annual workflow](#3-annual-workflow-after-june-ends), once the square footage file and master sheet for the fiscal year are ready. It reads no meter data, so it works the same for Harvest and Aurora and doesn't depend on notebooks 1 or 4.
+
+**Settings (Parameters cell):**
+
+| Setting               | Default                 | What it does                                                                                                      |
+| --------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `FY`                  | `"fy25"`                | Fiscal year of both input files (`fy26` = Jul 2025 to Jun 2026).                                                   |
+| `sf_col`              | `"building_complex_sf"` | Master sheet column the square footage is written into. Added if it doesn't exist yet.                            |
+| `extra_header_rows`   | `0`                     | Lines above the column-name row in the master sheet CSV. They are kept as they are when the file is saved.        |
+
+**Inputs (`data/extracts/`):**
+
+- `building_complex_sf_fyXX.csv`: one row per building complex, with `building_complex_id`, `building_complex_name`, `count bldgs` (buildings in the complex), `count sf` (buildings that have a square footage) and `sum` (total square footage)
+- `building_complex_master_sheet_fyXX.csv`: the master sheet, with a `building_complex_id` column
+
+**What it does:** for each complex where **every** building has a square footage (`count bldgs == count sf`), it writes `sum` into the `sf_col` column of the master sheet, matched on `building_complex_id`. Complexes with some buildings missing square footage are skipped, because their total would be too low. The master sheet is edited in place with no backup. Only `sf_col` changes; the other columns are saved exactly as read. Rerunning is safe.
+
+**Output:** `data/outputs/sf_report_fyXX.csv` lists the complexes that weren't filled in, with a `reason` column:
+
+- `count_mismatch`: some buildings in the complex have no square footage
+- `id_not_found`: the ID is in the square footage file but not in the master sheet
+
 ### Notebook 4: interval processing
 
 **When:** after notebook 1 for the same month or year, using the same settings.
@@ -402,8 +434,6 @@ The same cell has the file paths and `reading_interval = '15min'`, which don't n
 
 ## 7. Other notebooks
 
-- `2.kw_sum.ipynb`: older Aurora kW-based annual kWh (sum of kW/4). Not part of the monthly workflow.
-- `3.sf_report.ipynb`: builds `sf_report.xlsx` from the building square footage extract.
+- `2.kw_sum.ipynb`: **Aurora only. Don't use it for Harvest.** Older Aurora kW-based annual kWh (sum of kW/4). Not part of the monthly workflow. Harvest's kW is calculated from its kWh meter readings and has the same data gaps, so notebook 1 already covers those meters.
+- `3.sf_report.ipynb`: annual square footage step. See [Notebook 3](#notebook-3-square-footage).
 - `5.extra.ipynb`: data file helpers (combine exports, check a file's date range, fill from Aurora, Gilmore swap). See [Notebook 5](#notebook-5-data-file-helpers).
-
-> **TODO:** say whether notebooks 2, 3 and 5 are still needed, and add any yearly tasks not covered here.
